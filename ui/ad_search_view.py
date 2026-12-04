@@ -804,7 +804,7 @@ def _render_ad_card(
         # -------------------------------------------------
 
         title_col, button_col = st.columns(
-            [5, 2.8],
+            [5, 2.8] if compare_enabled else [5, 4.5],
             vertical_alignment="center",
         )
 
