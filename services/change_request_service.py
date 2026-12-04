@@ -120,6 +120,12 @@ def register_change_request(
             "「広告変更依頼明細」のヘッダーがありません。"
         )
 
+    # 新項目がない場合、停止・再開の予定を欠落させたまま登録しない。
+    if any(row.get("変更種別") == "配信操作" for row in detail_rows):
+        required_delivery_headers = {"配信操作", "配信理由", "操作タイミング", "操作指定日"}
+        if not required_delivery_headers.issubset(detail_headers):
+            raise ValueError("広告変更依頼明細に配信操作の必要な列がありません。")
+
     detail_values = []
 
     for detail_no, detail_data in enumerate(
@@ -218,6 +224,20 @@ def _generate_request_id(
 # =========================================================
 # 広告変更依頼：申請内容詳細
 # =========================================================
+
+def _delivery_timing_parts(row):
+    """停止・再開の希望タイミングを履歴用に表示する。旧明細は空欄のまま扱う。"""
+    operation = str(row.get("配信操作", "") or "").strip()
+    timing = str(row.get("操作タイミング", "") or "").strip()
+    specified_date = str(row.get("操作指定日", "") or "").strip()
+    label = "再開" if operation == "配信再開" else "停止" if operation == "配信停止" else "操作"
+    parts = []
+    if timing:
+        parts.append(f"{label}タイミング：{timing}")
+    if specified_date and timing in ("停止日を指定", "再開日を指定"):
+        parts.append(f"{label}日：{specified_date}")
+    return parts
+
 
 def _build_request_detail_summary(
     detail_group,
@@ -517,6 +537,8 @@ def _build_request_detail_summary(
                 delivery_parts.append(
                     f"理由：{reason}"
                 )
+
+            delivery_parts.extend(_delivery_timing_parts(row))
 
             if delivery_parts:
                 details.append(
@@ -1440,6 +1462,7 @@ def _build_before_after_detail_summary(
 
         operation = ""
         reason = ""
+        timing_parts = []
 
         delivery_rows = detail_group[
             detail_group[
@@ -1451,6 +1474,10 @@ def _build_before_after_detail_summary(
         ]
 
         if not delivery_rows.empty:
+
+            delivery_row = delivery_rows.iloc[0]
+            operation = str(delivery_row.get("配信操作", "") or "").strip()
+            timing_parts = _delivery_timing_parts(delivery_row)
 
             reason = str(
                 delivery_rows.iloc[0].get(
@@ -1479,6 +1506,9 @@ def _build_before_after_detail_summary(
                     f"／理由：{reason}"
                 )
 
+            if timing_parts:
+                status_text += "／" + "／".join(timing_parts)
+
             details.append(
                 status_text
             )
@@ -1493,6 +1523,9 @@ def _build_before_after_detail_summary(
                 operation_text += (
                     f"／理由：{reason}"
                 )
+
+            if timing_parts:
+                operation_text += "／" + "／".join(timing_parts)
 
             details.append(
                 operation_text

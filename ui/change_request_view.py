@@ -37,7 +37,7 @@ def render_change_request_view(
     ad_data,
 ):
     """
-    広告の変更・停止依頼画面。
+    広告の変更・停止・再開依頼画面。
     """
 
     # =========================================================
@@ -131,7 +131,7 @@ def render_change_request_view(
     # ==================================================
 
     st.title(
-        "変更・停止依頼"
+        "変更・停止・再開依頼"
     )
 
     if st.button(
@@ -356,11 +356,66 @@ def render_change_request_view(
 
     delivery_request = None
     delivery_reason = ""
+    delivery_timing = None
+    delivery_date = None
 
 
-    # PAUSEDは依頼内容の選択を配信操作として使用する
-    if status == "PAUSED" and request_category in ["配信再開", "配信停止"]:
+    # 配信停止・再開は共通の明細項目で管理する。
+    if request_category in ["配信再開", "配信停止"]:
         delivery_request = request_category
+
+    if delivery_request == "配信再開":
+        delivery_reason = st.text_input(
+            "再開理由",
+            key="change_request_resume_reason",
+            placeholder="再開理由を入力してください",
+        )
+
+    if delivery_request == "配信停止":
+        stop_reason = st.selectbox(
+            "配信停止理由",
+            options=[
+                "",
+                "契約期間終了をもって更新せず",
+                "期間終了に伴い掲載アカウントを変更するため",
+                "クリエイティブ・顧客対応のため一時停止",
+                "強制解約",
+                "その他",
+            ],
+            key="change_request_stop_reason",
+            format_func=lambda value: "選択してください" if not value else value,
+        )
+        delivery_reason = stop_reason
+        if stop_reason == "その他":
+            delivery_reason = st.text_input(
+                "その他の理由",
+                key="change_request_delivery_other",
+                placeholder="理由を入力してください",
+            )
+
+    if delivery_request:
+        is_resume = delivery_request == "配信再開"
+        operation_label = "再開" if is_resume else "停止"
+        specify_option = f"{operation_label}日を指定"
+        timing_options = (
+            ["即時", specify_option]
+            if is_resume
+            else ["即時", "掲載終了日", specify_option]
+        )
+        delivery_timing = st.radio(
+            f"{operation_label}タイミング",
+            options=timing_options,
+            index=None,
+            key=f"change_request_{'resume' if is_resume else 'stop'}_timing",
+            horizontal=True,
+        )
+        if delivery_timing == specify_option:
+            delivery_date = st.date_input(
+                f"{operation_label}日",
+                value=None,
+                key=f"change_request_{'resume' if is_resume else 'stop'}_date",
+                format="YYYY/MM/DD",
+            )
 
     # ==================================================
     # 1. 設定・広告内容変更
@@ -949,39 +1004,10 @@ def render_change_request_view(
             )
 
     # ==================================================
-    # 2. 配信停止理由（ステータス共通）
-    # ==================================================
-    if request_category == "配信停止":
-        if status != "PAUSED":
-            delivery_request = "配信停止"
-
-        if delivery_request == "配信停止":
-            stop_reason = st.selectbox(
-                "配信停止理由",
-                options=[
-                    "",
-                    "契約期間終了をもって更新せず",
-                    "期間終了に伴い掲載アカウントを変更するため",
-                    "クリエイティブ・顧客対応のため一時停止",
-                    "強制解約",
-                    "その他",
-                ],
-                key="change_request_stop_reason",
-                format_func=lambda value: "選択してください" if not value else value,
-            )
-            delivery_reason = stop_reason
-            if stop_reason == "その他":
-                delivery_reason = st.text_input(
-                    "その他の理由",
-                    key="change_request_delivery_other",
-                    placeholder="理由を入力してください",
-                )
-
-    # ==================================================
     # 選択中の依頼内容
     # ==================================================
 
-    selected_types = []
+    selected_types = [delivery_request] if delivery_request else []
 
     if target_change:
         selected_types.append(
@@ -1013,10 +1039,6 @@ def render_change_request_view(
             "クリエイティブ差し替え"
         )
 
-    if delivery_request:
-        selected_types.append(
-            delivery_request
-        )
 
 
     # ==================================================
@@ -1248,6 +1270,14 @@ def render_change_request_view(
             validation_errors.append("配信について選択してください。")
         if delivery_request == "配信停止" and not delivery_reason.strip():
             validation_errors.append("配信停止理由を選択・入力してください。")
+        if delivery_request == "配信再開" and not delivery_reason.strip():
+            validation_errors.append("再開理由を入力してください。")
+        if delivery_request:
+            operation_label = "再開" if delivery_request == "配信再開" else "停止"
+            if not delivery_timing:
+                validation_errors.append(f"{operation_label}タイミングを選択してください。")
+            elif delivery_timing == f"{operation_label}日を指定" and delivery_date is None:
+                validation_errors.append(f"{operation_label}日を入力してください。")
 
     # ==================================================
     # 依頼する
@@ -1347,6 +1377,22 @@ def render_change_request_view(
             # ==================================================
 
             detail_rows = []
+
+            # 配信操作は設定変更より先に記録する。
+            if delivery_request:
+                detail_rows.append(
+                    {
+                        "変更種別": "配信操作",
+                        "配信操作": delivery_request,
+                        "配信理由": delivery_reason.strip(),
+                        "操作タイミング": delivery_timing,
+                        "操作指定日": (
+                            delivery_date.strftime("%Y/%m/%d")
+                            if delivery_date is not None
+                            else ""
+                        ),
+                    }
+                )
 
 
             # --------------------------------------------------
@@ -1477,23 +1523,6 @@ def render_change_request_view(
                         "変更種別": "クリエイティブ差し替え",
                         "クリエイティブ顧客確認済み": (
                             creative_confirmed
-                        ),
-                    }
-                )
-
-
-            # --------------------------------------------------
-            # 配信停止・再開
-            # --------------------------------------------------
-
-            if delivery_request:
-
-                detail_rows.append(
-                    {
-                        "変更種別": "配信操作",
-                        "配信操作": delivery_request,
-                        "配信理由": (
-                            delivery_reason.strip()
                         ),
                     }
                 )

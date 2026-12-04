@@ -25,7 +25,7 @@ from ui.change_request_view import (
 
 def _inject_change_request_style():
     """
-    変更・停止依頼ボタン専用スタイル。
+    変更・停止・再開依頼ボタン専用スタイル。
     """
 
     st.markdown(
@@ -48,14 +48,14 @@ def _inject_change_request_style():
     )
 
 # =========================================================
-# 変更・停止依頼：未完了一覧
+# 変更・停止・再開依頼：未完了一覧
 # =========================================================
 
 def _render_pending_change_requests(
     ad_data,
 ):
     """
-    未対応の変更・停止依頼を
+    未対応の変更・停止・再開依頼を
     1依頼 = 1行で表示する。
     """
 
@@ -66,7 +66,7 @@ def _render_pending_change_requests(
 
     except Exception as exc:
         st.error(
-            "変更・停止依頼の取得に失敗しました。"
+            "変更・停止・再開依頼の取得に失敗しました。"
         )
         st.exception(exc)
         return
@@ -122,7 +122,7 @@ def _render_pending_change_requests(
     st.divider()
 
     st.subheader(
-        f"変更・停止依頼　 {len(pending_df)}件"
+        f"変更・停止・再開依頼　 {len(pending_df)}件"
     )
 
     # =====================================================
@@ -251,7 +251,7 @@ def _render_change_history(
     base_ad_data,
 ):
     """
-    選択した広告の変更・停止依頼履歴を表示する。
+    選択した広告の変更・停止・再開依頼履歴を表示する。
     """
 
     ad_key = st.session_state.get(
@@ -804,7 +804,7 @@ def _render_ad_card(
         # -------------------------------------------------
 
         title_col, button_col = st.columns(
-            [5, 2.8],
+            [5, 2.8] if compare_enabled else [5, 4.5],
             vertical_alignment="center",
         )
 
@@ -938,7 +938,7 @@ def _render_ad_card(
                     ):
 
                         if st.button(
-                            "変更・停止依頼",
+                            "変更・停止・再開依頼",
                             key=(
                                 f"change_request_"
                                 f"{slot_number}_"
@@ -1773,7 +1773,7 @@ def render_ad_search_view(
     initialize_ad_search_state()
 
     # =====================================================
-    # 変更・停止依頼画面
+    # 変更・停止・再開依頼画面
     # =====================================================
 
     if st.session_state.get(
@@ -2400,7 +2400,7 @@ def render_ad_search_view(
                 return True
 
     # =====================================================
-    # 変更・停止依頼一覧
+    # 変更・停止・再開依頼一覧
     # =====================================================
 
     if has_result_area:
