@@ -1602,7 +1602,7 @@ def _build_before_after_detail_summary(
 
     return "／".join(details)
 
-def _build_legacy_replayed_history(
+def build_ad_change_history_with_before_after(
     base_ad,
     ad_key,
 ):
@@ -1685,6 +1685,10 @@ def _build_legacy_replayed_history(
 
     request_summaries = {}
     detail_summaries = {}
+    # Replay only while at least one pre-migration row is still unarchived.
+    needs_replay = any(not _snapshot_text(row.get("移行前履歴表示"))
+                       and not _snapshot_text(row.get("申請時点設定"))
+                       for _, row in history_df.iterrows())
 
 
     # =====================================================
@@ -1717,14 +1721,10 @@ def _build_legacy_replayed_history(
         ].copy()
 
         if request_details.empty:
-            request_summaries[
-                request_id
-            ] = ""
-
-            detail_summaries[
-                request_id
-            ] = ""
-
+            saved = _saved_history_summary(request_row, request_details)
+            request_summaries[request_id], detail_summaries[request_id] = (
+                saved if saved is not None else ("", "【移行前・未保存の再計算表示】")
+            )
             continue
 
 
@@ -1762,6 +1762,11 @@ def _build_legacy_replayed_history(
         # -------------------------------------------------
         # 依頼内容
         # -------------------------------------------------
+
+        saved = _saved_history_summary(request_row, request_details)
+        if saved is not None and not needs_replay:
+            request_summaries[request_id], detail_summaries[request_id] = saved
+            continue
 
         change_types = []
 
@@ -1841,6 +1846,13 @@ def _build_legacy_replayed_history(
         if status == "完了":
             current_ad = requested_ad
             ad_index = current_ad.index[0]
+
+        if saved is not None:
+            request_summaries[request_id], detail_summaries[request_id] = saved
+        else:
+            detail_summaries[request_id] = (
+                "【移行前・未保存の再計算表示】" + detail_summaries[request_id]
+            )
 
 
     # =====================================================
@@ -1959,27 +1971,6 @@ def _saved_history_summary(request_row, detail_group):
         parts.append(f"申請時点：{before} → 依頼：{summary or change_type}" if before
                      else f"依頼：{summary or change_type}")
     return types, " ｜ ".join(parts)
-
-
-def build_ad_change_history_with_before_after(base_ad, ad_key):
-    """Prefer archived display or immutable submission snapshot over mutable base."""
-    history = _build_legacy_replayed_history(base_ad, ad_key)
-    if history.empty:
-        return history
-    details = load_change_request_details()
-    for idx, row in history.iterrows():
-        group = details[details["依頼ID"].astype(str).str.strip() == _snapshot_text(row.get("依頼ID"))].copy()
-        if "明細No" in group.columns:
-            group["_order"] = pd.to_numeric(group["明細No"], errors="coerce")
-            group = group.sort_values("_order", kind="stable").drop(columns=["_order"])
-        saved = _saved_history_summary(row, group)
-        if saved is not None:
-            history.at[idx, "依頼内容"], history.at[idx, "申請内容詳細"] = saved
-        else:
-            history.at[idx, "申請内容詳細"] = (
-                "【移行前・未保存の再計算表示】" + _snapshot_text(row.get("申請内容詳細"))
-            )
-    return history
 
 
 def get_ad_change_history(
