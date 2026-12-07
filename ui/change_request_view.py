@@ -1537,6 +1537,7 @@ def render_change_request_view(
                 request_id = register_change_request(
                     parent_data=parent_data,
                     detail_rows=detail_rows,
+                    selected_ad=selected_ad,
                 )
 
             except Exception as exc:
