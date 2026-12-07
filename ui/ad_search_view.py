@@ -9,6 +9,8 @@ from services.ad_search import (
     search_ads,
     build_customer_results,
     get_customer_ads,
+    get_ad_key,
+    find_ad_by_key,
 )
 from services.change_request_service import (
     get_pending_change_requests,
@@ -679,30 +681,7 @@ def _clear_search(prefix):
 # =========================================================
 
 def _get_ad_key(row):
-    """
-    API広告・レガシー広告の両方で使える一意キーを返す。
-
-    API広告:
-        api:<ad_id>
-
-    レガシー広告:
-        legacy:<案件ID>:<キャンペーン名>
-    """
-
-    ad_id = str(row.get("ad_id", "") or "").strip()
-
-    if ad_id:
-        return f"api:{ad_id}"
-
-    case_id = str(row.get("案件ID", "") or "").strip()
-    campaign_name = str(
-        row.get("キャンペーン名", "") or ""
-    ).strip()
-
-    if case_id or campaign_name:
-        return f"legacy:{case_id}:{campaign_name}"
-
-    return ""
+    return get_ad_key(row)
 
 
 # =========================================================
@@ -769,12 +748,26 @@ def _display_value(
 def _render_ad_card(
     row,
     slot_number,
+    ad_data,
 ):
     """
     1広告をコンパクトな1列形式で表示する。
     """
 
     ad_key = _get_ad_key(row)
+    resolved = find_ad_by_key(ad_data, ad_key)
+    # A filtered result must never send an action to a different ad.
+    if resolved is None:
+        st.warning(f"{row.get('施設名', '')}：広告を一意に特定できません。")
+        return
+    if str(row.get("データ種別", "")).strip() == "LEGACY":
+        actual = pd.to_datetime(str(row.get("配信開始", "")).replace("-", "/").replace(".", "/"),
+                                format="%Y/%m/%d", errors="coerce")
+        target = pd.to_datetime(str(resolved.get("配信開始", "")).replace("-", "/").replace(".", "/"),
+                                format="%Y/%m/%d", errors="coerce")
+        if pd.isna(actual) or pd.isna(target) or actual != target:
+            st.info(f"{row.get('施設名', '')}：同じ広告キーの最新広告を検索してください。")
+            return
 
     selected_state_key = (
         f"selected_ad_{slot_number}_id"
@@ -1061,6 +1054,7 @@ def _render_search_results(
     search_results,
     slot_number,
     clear_prefix,
+    ad_data,
 ):
     """
     検索結果を
@@ -1216,6 +1210,7 @@ def _render_search_results(
                     _render_ad_card(
                         ad_row,
                         slot_number,
+                        ad_data,
                     )
 
                 continue
@@ -1340,6 +1335,7 @@ def _render_search_results(
                         _render_ad_card(
                             ad_row,
                             slot_number,
+                            ad_data,
                         )
 
 
@@ -1347,30 +1343,8 @@ def _render_search_results(
 # 選択広告取得
 # =========================================================
 
-def _find_selected_ad(
-    ad_data,
-    ad_key,
-):
-    """
-    API広告・レガシー広告共通の広告キーから
-    広告情報を取得する。
-    """
-
-    if not ad_key:
-        return None
-
-    matched = ad_data[
-        ad_data.apply(
-            _get_ad_key,
-            axis=1,
-        ).astype(str)
-        == str(ad_key)
-    ]
-
-    if matched.empty:
-        return None
-
-    return matched.iloc[0]
+def _find_selected_ad(ad_data, ad_key):
+    return find_ad_by_key(ad_data, ad_key)
 
 
 # =========================================================
@@ -2015,6 +1989,7 @@ def render_ad_search_view(
                 search_results=result_1,
                 slot_number=1,
                 clear_prefix="ad_search_1",
+                ad_data=ad_data,
             )
 
         # ---------------------------------------------
@@ -2037,6 +2012,7 @@ def render_ad_search_view(
                     search_results=result_1,
                     slot_number=1,
                     clear_prefix="ad_search_1",
+                    ad_data=ad_data,
                 )
 
             with result_col_2:
@@ -2046,6 +2022,7 @@ def render_ad_search_view(
                     search_results=result_2,
                     slot_number=2,
                     clear_prefix="ad_search_2",
+                    ad_data=ad_data,
                 )
 
     # =====================================================
