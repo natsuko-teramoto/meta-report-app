@@ -1,3 +1,4 @@
+import os
 import streamlit as st
 
 from services.ad_search import (
@@ -216,11 +217,26 @@ try:
 
     _t0 = perf_counter()
 
-    ad_data = apply_completed_changes_to_ad_data(
-        base_ad_data,
-        parent_df=change_requests,
-        detail_df=change_request_details,
-    )
+    # Explicit rollout switch: set only after verified migration and GAS activation.
+    # Never fall back to historical overlay merely because a new completion is pending.
+    canonical_enabled = os.environ.get("META_CANONICAL_SETTINGS_ENABLED", "").strip().upper() == "TRUE"
+    if canonical_enabled:
+        if "正本反映日時" not in change_requests.columns:
+            raise ValueError("正本反映日時の列がありません。")
+        ad_data = base_ad_data.copy()
+        if not change_requests.empty:
+            pending_reflection = change_requests[
+                change_requests["対応状況"].astype(str).str.strip().eq("完了")
+                & change_requests["正本反映日時"].fillna("").astype(str).str.strip().eq("")
+            ]
+            if not pending_reflection.empty:
+                st.warning(f"正本への反映待ちの完了依頼が{len(pending_reflection)}件あります。現在設定は正本の取得値を表示しています。")
+    else:
+        ad_data = apply_completed_changes_to_ad_data(
+            base_ad_data,
+            parent_df=change_requests,
+            detail_df=change_request_details,
+        )
 
     print(
         "[SPEED] ④ 完了済み変更反映: "

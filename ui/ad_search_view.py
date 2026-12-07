@@ -9,10 +9,15 @@ from services.ad_search import (
     search_ads,
     build_customer_results,
     get_customer_ads,
+    get_ad_key,
+    find_ad_by_key,
 )
 from services.change_request_service import (
     get_pending_change_requests,
     build_ad_change_history_with_before_after,
+    cancellation_enabled,
+    request_cancellation,
+    CANCELLATION_REASONS,
 )
 from services.period import (
     PERIOD_MODE_MONTH,
@@ -51,6 +56,37 @@ def _inject_change_request_style():
 # 変更・停止・再開依頼：未完了一覧
 # =========================================================
 
+def _render_cancellation_controls(row, request_id):
+    with st.container(border=True):
+        st.markdown("**この依頼を取消します**")
+        st.caption(f"{row.get('施設名', '')}｜{row.get('訴求内容', '')}｜{request_id}")
+        st.warning("既に実施した広告変更は元に戻りません。作業済みの場合は広告運用担当者に連絡してください。")
+        try:
+            applicants = load_applicant_master()
+            names = list(dict.fromkeys(str(name).strip() for name in applicants["申請者名"] if str(name).strip()))
+        except Exception as exc:
+            st.error("申請者マスタの取得に失敗しました。")
+            return
+        who = st.selectbox("取消者", [""] + names, key=f"cancel_who_{request_id}",
+                           format_func=lambda v: v or "選択してください")
+        reason = st.radio("取消理由", CANCELLATION_REASONS, index=None, key=f"cancel_reason_{request_id}")
+        other = st.text_area("その他の理由", max_chars=990, key=f"cancel_other_{request_id}") if reason == "その他" else ""
+        yes, back = st.columns(2)
+        if yes.button("取消を申請する", type="primary", key=f"cancel_submit_{request_id}",
+                      disabled=not who or not reason or (reason == "その他" and not other.strip())):
+            try:
+                request_cancellation(request_id, who, reason, other)
+            except Exception as exc:
+                st.error(f"取消申請を登録できませんでした：{exc}")
+            else:
+                st.session_state["cancel_request_id"] = None
+                st.session_state["cancel_flash"] = "取消申請を受け付けました。取消確定・通知は定期処理後に反映されます。"
+                st.rerun()
+        if back.button("戻る", key=f"cancel_back_{request_id}"):
+            st.session_state["cancel_request_id"] = None
+            st.rerun()
+
+
 def _render_pending_change_requests(
     ad_data,
 ):
@@ -71,6 +107,9 @@ def _render_pending_change_requests(
         st.exception(exc)
         return
 
+    flash = st.session_state.pop("cancel_flash", None)
+    if flash:
+        st.info(flash)
     if pending_df.empty:
         return
 
@@ -89,6 +128,7 @@ def _render_pending_change_requests(
         .map({
             "未対応": 0,
             "完了": 1,
+            "取消済み": 2,
         })
         .fillna(2)
     )
@@ -130,7 +170,8 @@ def _render_pending_change_requests(
     # =====================================================
 
     header_cols = st.columns(
-        [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0],
+        ([1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.2, 0.8] if cancellation_enabled()
+         else [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0]),
         gap="small",
     )
 
@@ -144,6 +185,8 @@ def _render_pending_change_requests(
         "掲載アカウント",
         "対応状況",
     ]
+    if cancellation_enabled():
+        headers.append("取消")
 
     for col, header in zip(
         header_cols,
@@ -168,7 +211,8 @@ def _render_pending_change_requests(
         ).strip()
 
         row_cols = st.columns(
-            [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0],
+            ([1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.2, 0.8] if cancellation_enabled()
+         else [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0]),
             gap="small",
             vertical_alignment="center",
         )
@@ -238,9 +282,30 @@ def _render_pending_change_requests(
                 ) or ""
             ).strip()
 
-            st.write(
-                status
-            )
+            intent = str(row.get("取消日時", "") or "").strip()
+            if status == "取消済み":
+                st.markdown(":red[取消済み]")
+                st.caption(str(row.get("取消者", "")) + "／" + str(row.get("取消理由", "")))
+                st.caption(intent)
+                if not str(row.get("取消通知日時", "") or "").strip():
+                    st.caption("取消通知待ち")
+            elif status == "未対応" and intent:
+                st.write("取消処理中")
+            elif status == "完了" and intent:
+                st.write("完了")
+                st.warning("取消申請あり・要確認")
+            else:
+                st.write(status)
+
+        if cancellation_enabled():
+            with row_cols[8]:
+                if status == "未対応" and not intent:
+                    if st.button("取消", key=f"cancel_open_{request_id}"):
+                        st.session_state["cancel_request_id"] = request_id
+                        st.rerun()
+            if (status == "未対応" and not intent
+                    and st.session_state.get("cancel_request_id") == request_id):
+                _render_cancellation_controls(row, request_id)
 
 # =========================================================
 # 変更履歴
@@ -679,30 +744,7 @@ def _clear_search(prefix):
 # =========================================================
 
 def _get_ad_key(row):
-    """
-    API広告・レガシー広告の両方で使える一意キーを返す。
-
-    API広告:
-        api:<ad_id>
-
-    レガシー広告:
-        legacy:<案件ID>:<キャンペーン名>
-    """
-
-    ad_id = str(row.get("ad_id", "") or "").strip()
-
-    if ad_id:
-        return f"api:{ad_id}"
-
-    case_id = str(row.get("案件ID", "") or "").strip()
-    campaign_name = str(
-        row.get("キャンペーン名", "") or ""
-    ).strip()
-
-    if case_id or campaign_name:
-        return f"legacy:{case_id}:{campaign_name}"
-
-    return ""
+    return get_ad_key(row)
 
 
 # =========================================================
@@ -769,12 +811,26 @@ def _display_value(
 def _render_ad_card(
     row,
     slot_number,
+    ad_data,
 ):
     """
     1広告をコンパクトな1列形式で表示する。
     """
 
     ad_key = _get_ad_key(row)
+    resolved = find_ad_by_key(ad_data, ad_key)
+    # A filtered result must never send an action to a different ad.
+    if resolved is None:
+        st.warning(f"{row.get('施設名', '')}：広告を一意に特定できません。")
+        return
+    if str(row.get("データ種別", "")).strip() == "LEGACY":
+        actual = pd.to_datetime(str(row.get("配信開始", "")).replace("-", "/").replace(".", "/"),
+                                format="%Y/%m/%d", errors="coerce")
+        target = pd.to_datetime(str(resolved.get("配信開始", "")).replace("-", "/").replace(".", "/"),
+                                format="%Y/%m/%d", errors="coerce")
+        if pd.isna(actual) or pd.isna(target) or actual != target:
+            st.info(f"{row.get('施設名', '')}：同じ広告キーの最新広告を検索してください。")
+            return
 
     selected_state_key = (
         f"selected_ad_{slot_number}_id"
@@ -1061,6 +1117,7 @@ def _render_search_results(
     search_results,
     slot_number,
     clear_prefix,
+    ad_data,
 ):
     """
     検索結果を
@@ -1216,6 +1273,7 @@ def _render_search_results(
                     _render_ad_card(
                         ad_row,
                         slot_number,
+                        ad_data,
                     )
 
                 continue
@@ -1340,6 +1398,7 @@ def _render_search_results(
                         _render_ad_card(
                             ad_row,
                             slot_number,
+                            ad_data,
                         )
 
 
@@ -1347,30 +1406,8 @@ def _render_search_results(
 # 選択広告取得
 # =========================================================
 
-def _find_selected_ad(
-    ad_data,
-    ad_key,
-):
-    """
-    API広告・レガシー広告共通の広告キーから
-    広告情報を取得する。
-    """
-
-    if not ad_key:
-        return None
-
-    matched = ad_data[
-        ad_data.apply(
-            _get_ad_key,
-            axis=1,
-        ).astype(str)
-        == str(ad_key)
-    ]
-
-    if matched.empty:
-        return None
-
-    return matched.iloc[0]
+def _find_selected_ad(ad_data, ad_key):
+    return find_ad_by_key(ad_data, ad_key)
 
 
 # =========================================================
@@ -2015,6 +2052,7 @@ def render_ad_search_view(
                 search_results=result_1,
                 slot_number=1,
                 clear_prefix="ad_search_1",
+                ad_data=ad_data,
             )
 
         # ---------------------------------------------
@@ -2037,6 +2075,7 @@ def render_ad_search_view(
                     search_results=result_1,
                     slot_number=1,
                     clear_prefix="ad_search_1",
+                    ad_data=ad_data,
                 )
 
             with result_col_2:
@@ -2046,6 +2085,7 @@ def render_ad_search_view(
                     search_results=result_2,
                     slot_number=2,
                     clear_prefix="ad_search_2",
+                    ad_data=ad_data,
                 )
 
     # =====================================================

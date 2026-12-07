@@ -1,4 +1,7 @@
 from datetime import datetime
+from zoneinfo import ZoneInfo
+import os
+import json
 import pandas as pd
 from data_sources.master_source import (
     SHEET_NAMES,
@@ -15,9 +18,38 @@ from services.ad_search import (
 # 広告変更依頼：登録
 # =========================================================
 
+SNAPSHOT_FIELDS = (
+    "エリア", "年齢", "性別", "年間広告費",
+    "配信開始", "配信終了", "状態",
+    "データ種別", "案件ID", "キャンペーン名",
+    "広告アカウント名", "ad_id", "adset_id",
+)
+
+
+def _snapshot_text(value):
+    return "" if value is None or pd.isna(value) else str(value).strip()
+
+
+def _build_submission_snapshot(selected_ad, ad_key):
+    """Save displayed settings, not independently verified Meta settings."""
+    if selected_ad is None or not ad_key or get_ad_key(selected_ad) != ad_key:
+        raise ValueError("申請対象の広告設定を特定できません。")
+    missing = set(SNAPSHOT_FIELDS[:7]) - set(selected_ad.keys())
+    if missing:
+        raise ValueError("申請時点設定の必要項目がありません：" + "、".join(sorted(missing)))
+    return json.dumps({
+        "version": 1,
+        "source": "申請時点の画面表示設定",
+        "ad_key": ad_key,
+        "settings": {key: _snapshot_text(selected_ad.get(key)) for key in SNAPSHOT_FIELDS},
+    }, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def register_change_request(
     parent_data,
     detail_rows,
+    *,
+    selected_ad,
 ):
     """
     広告変更依頼をGoogle Sheetsへ登録する。
@@ -77,8 +109,12 @@ def register_change_request(
             "「広告変更依頼」のヘッダーがありません。"
         )
 
-    parent_record = dict(
-        parent_data
+    if "申請時点設定" not in parent_headers:
+        raise ValueError("広告変更依頼に申請時点設定の列がありません。")
+
+    parent_record = dict(parent_data)
+    parent_record["申請時点設定"] = _build_submission_snapshot(
+        selected_ad, parent_record.get("対象広告キー", "")
     )
 
     parent_record["依頼ID"] = request_id
@@ -553,6 +589,60 @@ def _build_request_detail_summary(
 # 広告変更依頼：未完了一覧取得
 # =========================================================
 
+CANCELLATION_REASONS = (
+    "対象広告の間違い", "依頼内容の間違い", "依頼不要", "その他",
+)
+
+
+def cancellation_enabled():
+    return os.environ.get("META_CANCELLATION_ENABLED", "").strip().upper() == "TRUE"
+
+
+def request_cancellation(request_id, canceller, reason, other=""):
+    """Record intent only. GAS resolves cancellation vs completion under its lock."""
+    if not cancellation_enabled():
+        raise ValueError("取消機能はまだ有効化されていません。")
+    request_id, canceller, reason, other = map(_snapshot_text, (request_id, canceller, reason, other))
+    if not request_id or not canceller or reason not in CANCELLATION_REASONS:
+        raise ValueError("取消者と取消理由を指定してください。")
+    if reason == "その他" and not other:
+        raise ValueError("その他の理由を入力してください。")
+    reason_text = reason + ("：" + other if reason == "その他" else "")
+    if len(reason_text) > 1000:
+        raise ValueError("取消理由は1000文字以内で入力してください。")
+
+    # Check against current active applicants, not only the browser's selection.
+    from data_sources.master_source import load_applicant_master
+    load_applicant_master.clear()
+    applicants = load_applicant_master()
+    if canceller not in set(applicants["申請者名"].map(_snapshot_text)):
+        raise ValueError("取消者が有効な申請者マスタに存在しません。")
+    sheet = get_spreadsheet().worksheet(SHEET_NAMES["change_requests"])
+    values = sheet.get_all_values()
+    headers = values[0] if values else []
+    required = ("依頼ID", "対応状況", "取消者", "取消理由", "取消日時", "取消通知日時")
+    if any(headers.count(h) != 1 for h in required) or headers[20:24] != list(required[2:]):
+        raise ValueError("取消用の列構成が一致しません。")
+    def read_request(rows):
+        matches = [(n, dict(zip(headers, row))) for n, row in enumerate(rows[1:], 2)
+                   if _snapshot_text(row[headers.index("依頼ID")]) == request_id]
+        if len(matches) != 1:
+            raise ValueError("依頼IDを一意に特定できません。")
+        return matches[0]
+    row_num, record = read_request(values)
+    if record.get("対応状況") != "未対応" or any(_snapshot_text(record.get(h)) for h in required[2:]):
+        raise ValueError("依頼は既に完了、取消済み、または取消処理中です。")
+    # Write only U:W, never overwrite the status or the actual work record.
+    fresh = sheet.get(f"A{row_num}:X{row_num}")[0]
+    if fresh[headers.index("依頼ID")] != request_id or fresh[headers.index("対応状況")] != "未対応" or any(fresh[20:24]):
+        raise ValueError("依頼状態が変わりました。再表示してください。")
+    stamp = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y/%m/%d %H:%M:%S")
+    sheet.update(range_name=f"U{row_num}:W{row_num}", values=[[canceller, reason_text, stamp]],
+                 value_input_option="RAW")
+    load_change_requests.clear()
+    return stamp
+
+
 def get_pending_change_requests(
     ad_data=None,
 ):
@@ -603,7 +693,7 @@ def get_pending_change_requests(
     # ・完了   → 完了後1か月以内だけ表示
     # -----------------------------------------------------
 
-    now = pd.Timestamp.now()
+    now = pd.Timestamp.now(tz="Asia/Tokyo").tz_localize(None)
 
     one_month_ago = (
         now - pd.DateOffset(months=1)
@@ -615,8 +705,13 @@ def get_pending_change_requests(
         .str.strip()
     )
 
-    is_incomplete = (
-        status != "完了"
+    is_incomplete = ~status.isin(["完了", "取消済み"])
+    cancelled_at = pd.to_datetime(
+        parent_df.get("取消日時", pd.Series("", index=parent_df.index)),
+        errors="coerce",
+    )
+    is_recently_cancelled = (status == "取消済み") & (
+        cancelled_at.isna() | (cancelled_at >= one_month_ago)
     )
 
     is_recently_completed = (
@@ -631,6 +726,7 @@ def get_pending_change_requests(
     pending_df = parent_df[
         is_incomplete
         | is_recently_completed
+        | is_recently_cancelled
     ].copy()
 
     if pending_df.empty:
@@ -968,23 +1064,10 @@ def apply_completed_changes_to_ad_data(
         # 対象広告を特定
         # -------------------------------------------------
 
-        matched_indexes = (
-            current_ad_data[
-                current_ad_data.apply(
-                    lambda row:
-                    get_ad_key(
-                        row
-                    )
-                    == ad_key,
-                    axis=1,
-                )
-            ].index
-        )
-
-        if len(matched_indexes) == 0:
+        target_ad = find_ad_by_key(current_ad_data, ad_key)
+        if target_ad is None:
             continue
-
-        ad_index = matched_indexes[0]
+        ad_index = target_ad.name
 
 
         # -------------------------------------------------
@@ -1651,6 +1734,10 @@ def build_ad_change_history_with_before_after(
 
     request_summaries = {}
     detail_summaries = {}
+    # Replay only while at least one pre-migration row is still unarchived.
+    needs_replay = any(not _snapshot_text(row.get("移行前履歴表示"))
+                       and not _snapshot_text(row.get("申請時点設定"))
+                       for _, row in history_df.iterrows())
 
 
     # =====================================================
@@ -1683,14 +1770,10 @@ def build_ad_change_history_with_before_after(
         ].copy()
 
         if request_details.empty:
-            request_summaries[
-                request_id
-            ] = ""
-
-            detail_summaries[
-                request_id
-            ] = ""
-
+            saved = _saved_history_summary(request_row, request_details)
+            request_summaries[request_id], detail_summaries[request_id] = (
+                saved if saved is not None else ("", "【移行前・未保存の再計算表示】")
+            )
             continue
 
 
@@ -1728,6 +1811,11 @@ def build_ad_change_history_with_before_after(
         # -------------------------------------------------
         # 依頼内容
         # -------------------------------------------------
+
+        saved = _saved_history_summary(request_row, request_details)
+        if saved is not None and not needs_replay:
+            request_summaries[request_id], detail_summaries[request_id] = saved
+            continue
 
         change_types = []
 
@@ -1808,6 +1896,13 @@ def build_ad_change_history_with_before_after(
             current_ad = requested_ad
             ad_index = current_ad.index[0]
 
+        if saved is not None:
+            request_summaries[request_id], detail_summaries[request_id] = saved
+        else:
+            detail_summaries[request_id] = (
+                "【移行前・未保存の再計算表示】" + detail_summaries[request_id]
+            )
+
 
     # =====================================================
     # 履歴表示列へ反映
@@ -1869,6 +1964,63 @@ def build_ad_change_history_with_before_after(
 # =========================================================
 # 広告変更依頼：広告別変更履歴
 # =========================================================
+
+def _saved_history_summary(request_row, detail_group):
+    archive = _snapshot_text(request_row.get("移行前履歴表示"))
+    snapshot = _snapshot_text(request_row.get("申請時点設定"))
+    if not archive and not snapshot:
+        return None
+    types = "・".join(dict.fromkeys(
+        _snapshot_text(v) for v in detail_group["変更種別"] if _snapshot_text(v)
+    )) if "変更種別" in detail_group else ""
+    try:
+        if archive:
+            saved = json.loads(archive)
+            if (saved.get("version") != 1
+                    or not isinstance(saved.get("依頼内容"), str)
+                    or not isinstance(saved.get("申請内容詳細"), str)):
+                raise ValueError("invalid archive")
+            return saved["依頼内容"], "【移行前の再計算表示】" + (saved["申請内容詳細"] or "―")
+        saved = json.loads(snapshot)
+        settings = saved.get("settings")
+        if (saved.get("version") != 1
+                or saved.get("ad_key") != _snapshot_text(request_row.get("対象広告キー"))
+                or not isinstance(settings, dict)
+                or not all(isinstance(settings.get(k), str) for k in SNAPSHOT_FIELDS[:7])):
+            raise ValueError("invalid snapshot")
+    except (ValueError, TypeError, AttributeError):
+        return types, "保存済み履歴の形式を確認してください（再計算しません）"
+
+    parts = []
+    aliases = {
+        "配信期間延長（更新以外）": "配信期間延長",
+        "テキストやリンク先変更など": "テキスト・リンク先等変更",
+    }
+    for _, row in detail_group.iterrows():
+        change_type = _snapshot_text(row.get("変更種別"))
+        normalized_type = aliases.get(change_type, change_type)
+        requested = row.to_dict()
+        requested["変更種別"] = normalized_type
+        summary = _build_request_detail_summary(pd.DataFrame([requested]))
+        fields = []
+        if normalized_type == "ターゲット変更":
+            if _snapshot_text(row.get("変更後年齢下限")) or _snapshot_text(row.get("変更後年齢上限")):
+                fields.append("年齢")
+            if _snapshot_text(row.get("変更後性別")):
+                fields.append("性別")
+        elif normalized_type == "エリア変更":
+            fields = ["エリア"]
+        elif normalized_type == "予算変更":
+            fields = ["年間広告費"]
+        elif normalized_type == "配信期間延長":
+            fields = ["配信終了"]
+        elif normalized_type == "配信操作":
+            fields = ["状態"]
+        before = "／".join(f"{k}：{settings[k] or '―'}" for k in fields)
+        parts.append(f"申請時点：{before} → 依頼：{summary or change_type}" if before
+                     else f"依頼：{summary or change_type}")
+    return types, " ｜ ".join(parts)
+
 
 def get_ad_change_history(
     ad_key,

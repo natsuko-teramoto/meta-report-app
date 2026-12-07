@@ -1133,7 +1133,18 @@ def find_ad_by_key(
         == str(ad_key)
     ]
 
-    if matched.empty:
+    if len(matched) == 1:
+        return matched.iloc[0]
+    if matched.empty or not str(ad_key).startswith("legacy:"):
         return None
 
-    return matched.iloc[0]
+    # Same legacy key: resolve the latest actual publication start.
+    # A missing/invalid date or a tie is unsafe to resolve automatically.
+    starts = matched["配信開始"].map(
+        lambda value: pd.to_datetime(str(value).strip().replace("-", "/").replace(".", "/"),
+                                     format="%Y/%m/%d", errors="coerce")
+    )
+    if starts.isna().any():
+        return None
+    latest = matched.loc[starts == starts.max()]
+    return latest.iloc[0] if len(latest) == 1 else None
