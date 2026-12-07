@@ -285,10 +285,6 @@ def _render_pending_change_requests(
             intent = str(row.get("取消日時", "") or "").strip()
             if status == "取消済み":
                 st.markdown(":red[取消済み]")
-                st.caption(str(row.get("取消者", "")) + "／" + str(row.get("取消理由", "")))
-                st.caption(intent)
-                if not str(row.get("取消通知日時", "") or "").strip():
-                    st.caption("取消通知待ち")
             elif status == "未対応" and intent:
                 st.write("取消処理中")
             elif status == "完了" and intent:
@@ -486,15 +482,20 @@ def _render_change_history(
             ),
         ]
 
-        for col, value in zip(
-            row_cols,
-            values,
-        ):
-
+        for index, (col, value) in enumerate(zip(row_cols, values)):
             with col:
-                st.write(
-                    value
-                )
+                if index == 4 and str(value).strip() == "取消済み":
+                    st.markdown(":red[取消済み]")
+                else:
+                    st.write(value)
+                if index == 3 and str(row.get("対応状況", "")).strip() == "取消済み":
+                    for field in ("取消者", "取消理由", "取消日時", "取消通知日時"):
+                        item = row.get(field, "")
+                        if pd.notna(item) and str(item).strip():
+                            st.caption(f"{field}：{item}")
+                    notified = row.get("取消通知日時", "")
+                    if pd.isna(notified) or not str(notified).strip():
+                        st.caption("取消通知待ち")
 
 # =========================================================
 # 定数
