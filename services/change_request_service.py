@@ -1973,6 +1973,10 @@ def _saved_history_summary(request_row, detail_group):
     types = "・".join(dict.fromkeys(
         _snapshot_text(v) for v in detail_group["変更種別"] if _snapshot_text(v)
     )) if "変更種別" in detail_group else ""
+    aliases = {
+        "配信期間延長（更新以外）": "配信期間延長",
+        "テキストやリンク先変更など": "テキスト・リンク先等変更",
+    }
     try:
         if archive:
             saved = json.loads(archive)
@@ -1980,7 +1984,18 @@ def _saved_history_summary(request_row, detail_group):
                     or not isinstance(saved.get("依頼内容"), str)
                     or not isinstance(saved.get("申請内容詳細"), str)):
                 raise ValueError("invalid archive")
-            return saved["依頼内容"], "【移行前の再計算表示】" + (saved["申請内容詳細"] or "―")
+            archived_detail = saved["申請内容詳細"]
+            if archived_detail.strip() not in ("", "―", "—"):
+                return saved["依頼内容"], "【移行前の再計算表示】" + archived_detail
+            # Preserve the archived value; only supplement missing display text
+            # from the original request details, never from current ad settings.
+            original_details = detail_group.copy().fillna("")
+            if "変更種別" in original_details.columns:
+                original_details["変更種別"] = original_details["変更種別"].replace(aliases)
+            summary = _build_request_detail_summary(original_details)
+            if summary:
+                return saved["依頼内容"], "【保存済み申請明細】" + summary
+            return saved["依頼内容"], "【移行前の再計算表示】" + (archived_detail or "―")
         saved = json.loads(snapshot)
         settings = saved.get("settings")
         if (saved.get("version") != 1
@@ -1992,10 +2007,6 @@ def _saved_history_summary(request_row, detail_group):
         return types, "保存済み履歴の形式を確認してください（再計算しません）"
 
     parts = []
-    aliases = {
-        "配信期間延長（更新以外）": "配信期間延長",
-        "テキストやリンク先変更など": "テキスト・リンク先等変更",
-    }
     for _, row in detail_group.iterrows():
         change_type = _snapshot_text(row.get("変更種別"))
         normalized_type = aliases.get(change_type, change_type)
