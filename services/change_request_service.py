@@ -1,4 +1,6 @@
 from datetime import datetime
+from zoneinfo import ZoneInfo
+import os
 import json
 import pandas as pd
 from data_sources.master_source import (
@@ -587,6 +589,60 @@ def _build_request_detail_summary(
 # 広告変更依頼：未完了一覧取得
 # =========================================================
 
+CANCELLATION_REASONS = (
+    "対象広告の間違い", "依頼内容の間違い", "依頼不要", "その他",
+)
+
+
+def cancellation_enabled():
+    return os.environ.get("META_CANCELLATION_ENABLED", "").strip().upper() == "TRUE"
+
+
+def request_cancellation(request_id, canceller, reason, other=""):
+    """Record intent only. GAS resolves cancellation vs completion under its lock."""
+    if not cancellation_enabled():
+        raise ValueError("取消機能はまだ有効化されていません。")
+    request_id, canceller, reason, other = map(_snapshot_text, (request_id, canceller, reason, other))
+    if not request_id or not canceller or reason not in CANCELLATION_REASONS:
+        raise ValueError("取消者と取消理由を指定してください。")
+    if reason == "その他" and not other:
+        raise ValueError("その他の理由を入力してください。")
+    reason_text = reason + ("：" + other if reason == "その他" else "")
+    if len(reason_text) > 1000:
+        raise ValueError("取消理由は1000文字以内で入力してください。")
+
+    # Check against current active applicants, not only the browser's selection.
+    from data_sources.master_source import load_applicant_master
+    load_applicant_master.clear()
+    applicants = load_applicant_master()
+    if canceller not in set(applicants["申請者名"].map(_snapshot_text)):
+        raise ValueError("取消者が有効な申請者マスタに存在しません。")
+    sheet = get_spreadsheet().worksheet(SHEET_NAMES["change_requests"])
+    values = sheet.get_all_values()
+    headers = values[0] if values else []
+    required = ("依頼ID", "対応状況", "取消者", "取消理由", "取消日時", "取消通知日時")
+    if any(headers.count(h) != 1 for h in required) or headers[20:24] != list(required[2:]):
+        raise ValueError("取消用の列構成が一致しません。")
+    def read_request(rows):
+        matches = [(n, dict(zip(headers, row))) for n, row in enumerate(rows[1:], 2)
+                   if _snapshot_text(row[headers.index("依頼ID")]) == request_id]
+        if len(matches) != 1:
+            raise ValueError("依頼IDを一意に特定できません。")
+        return matches[0]
+    row_num, record = read_request(values)
+    if record.get("対応状況") != "未対応" or any(_snapshot_text(record.get(h)) for h in required[2:]):
+        raise ValueError("依頼は既に完了、取消済み、または取消処理中です。")
+    # Write only U:W, never overwrite the status or the actual work record.
+    fresh = sheet.get(f"A{row_num}:X{row_num}")[0]
+    if fresh[headers.index("依頼ID")] != request_id or fresh[headers.index("対応状況")] != "未対応" or any(fresh[20:24]):
+        raise ValueError("依頼状態が変わりました。再表示してください。")
+    stamp = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y/%m/%d %H:%M:%S")
+    sheet.update(range_name=f"U{row_num}:W{row_num}", values=[[canceller, reason_text, stamp]],
+                 value_input_option="RAW")
+    load_change_requests.clear()
+    return stamp
+
+
 def get_pending_change_requests(
     ad_data=None,
 ):
@@ -637,7 +693,7 @@ def get_pending_change_requests(
     # ・完了   → 完了後1か月以内だけ表示
     # -----------------------------------------------------
 
-    now = pd.Timestamp.now()
+    now = pd.Timestamp.now(tz="Asia/Tokyo").tz_localize(None)
 
     one_month_ago = (
         now - pd.DateOffset(months=1)
@@ -649,8 +705,13 @@ def get_pending_change_requests(
         .str.strip()
     )
 
-    is_incomplete = (
-        status != "完了"
+    is_incomplete = ~status.isin(["完了", "取消済み"])
+    cancelled_at = pd.to_datetime(
+        parent_df.get("取消日時", pd.Series("", index=parent_df.index)),
+        errors="coerce",
+    )
+    is_recently_cancelled = (status == "取消済み") & (
+        cancelled_at.isna() | (cancelled_at >= one_month_ago)
     )
 
     is_recently_completed = (
@@ -665,6 +726,7 @@ def get_pending_change_requests(
     pending_df = parent_df[
         is_incomplete
         | is_recently_completed
+        | is_recently_cancelled
     ].copy()
 
     if pending_df.empty:
