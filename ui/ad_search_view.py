@@ -15,6 +15,9 @@ from services.ad_search import (
 from services.change_request_service import (
     get_pending_change_requests,
     build_ad_change_history_with_before_after,
+    cancellation_enabled,
+    request_cancellation,
+    CANCELLATION_REASONS,
 )
 from services.period import (
     PERIOD_MODE_MONTH,
@@ -53,6 +56,37 @@ def _inject_change_request_style():
 # 変更・停止・再開依頼：未完了一覧
 # =========================================================
 
+def _render_cancellation_controls(row, request_id):
+    with st.container(border=True):
+        st.markdown("**この依頼を取消します**")
+        st.caption(f"{row.get('施設名', '')}｜{row.get('訴求内容', '')}｜{request_id}")
+        st.warning("既に実施した広告変更は元に戻りません。作業済みの場合は広告運用担当者に連絡してください。")
+        try:
+            applicants = load_applicant_master()
+            names = list(dict.fromkeys(str(name).strip() for name in applicants["申請者名"] if str(name).strip()))
+        except Exception as exc:
+            st.error("申請者マスタの取得に失敗しました。")
+            return
+        who = st.selectbox("取消者", [""] + names, key=f"cancel_who_{request_id}",
+                           format_func=lambda v: v or "選択してください")
+        reason = st.radio("取消理由", CANCELLATION_REASONS, index=None, key=f"cancel_reason_{request_id}")
+        other = st.text_area("その他の理由", max_chars=990, key=f"cancel_other_{request_id}") if reason == "その他" else ""
+        yes, back = st.columns(2)
+        if yes.button("取消を申請する", type="primary", key=f"cancel_submit_{request_id}",
+                      disabled=not who or not reason or (reason == "その他" and not other.strip())):
+            try:
+                request_cancellation(request_id, who, reason, other)
+            except Exception as exc:
+                st.error(f"取消申請を登録できませんでした：{exc}")
+            else:
+                st.session_state["cancel_request_id"] = None
+                st.session_state["cancel_flash"] = "取消申請を受け付けました。取消確定・通知は定期処理後に反映されます。"
+                st.rerun()
+        if back.button("戻る", key=f"cancel_back_{request_id}"):
+            st.session_state["cancel_request_id"] = None
+            st.rerun()
+
+
 def _render_pending_change_requests(
     ad_data,
 ):
@@ -73,6 +107,9 @@ def _render_pending_change_requests(
         st.exception(exc)
         return
 
+    flash = st.session_state.pop("cancel_flash", None)
+    if flash:
+        st.info(flash)
     if pending_df.empty:
         return
 
@@ -91,6 +128,7 @@ def _render_pending_change_requests(
         .map({
             "未対応": 0,
             "完了": 1,
+            "取消済み": 2,
         })
         .fillna(2)
     )
@@ -132,7 +170,8 @@ def _render_pending_change_requests(
     # =====================================================
 
     header_cols = st.columns(
-        [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0],
+        ([1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.2, 0.8] if cancellation_enabled()
+         else [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0]),
         gap="small",
     )
 
@@ -146,6 +185,8 @@ def _render_pending_change_requests(
         "掲載アカウント",
         "対応状況",
     ]
+    if cancellation_enabled():
+        headers.append("取消")
 
     for col, header in zip(
         header_cols,
@@ -170,7 +211,8 @@ def _render_pending_change_requests(
         ).strip()
 
         row_cols = st.columns(
-            [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0],
+            ([1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.2, 0.8] if cancellation_enabled()
+         else [1.5, 2.4, 1.3, 1.2, 1.5, 3.0, 2.0, 1.0]),
             gap="small",
             vertical_alignment="center",
         )
@@ -240,9 +282,30 @@ def _render_pending_change_requests(
                 ) or ""
             ).strip()
 
-            st.write(
-                status
-            )
+            intent = str(row.get("取消日時", "") or "").strip()
+            if status == "取消済み":
+                st.markdown(":red[取消済み]")
+                st.caption(str(row.get("取消者", "")) + "／" + str(row.get("取消理由", "")))
+                st.caption(intent)
+                if not str(row.get("取消通知日時", "") or "").strip():
+                    st.caption("取消通知待ち")
+            elif status == "未対応" and intent:
+                st.write("取消処理中")
+            elif status == "完了" and intent:
+                st.write("完了")
+                st.warning("取消申請あり・要確認")
+            else:
+                st.write(status)
+
+        if cancellation_enabled():
+            with row_cols[8]:
+                if status == "未対応" and not intent:
+                    if st.button("取消", key=f"cancel_open_{request_id}"):
+                        st.session_state["cancel_request_id"] = request_id
+                        st.rerun()
+            if (status == "未対応" and not intent
+                    and st.session_state.get("cancel_request_id") == request_id):
+                _render_cancellation_controls(row, request_id)
 
 # =========================================================
 # 変更履歴
