@@ -1002,23 +1002,10 @@ def apply_completed_changes_to_ad_data(
         # 対象広告を特定
         # -------------------------------------------------
 
-        matched_indexes = (
-            current_ad_data[
-                current_ad_data.apply(
-                    lambda row:
-                    get_ad_key(
-                        row
-                    )
-                    == ad_key,
-                    axis=1,
-                )
-            ].index
-        )
-
-        if len(matched_indexes) == 0:
+        target_ad = find_ad_by_key(current_ad_data, ad_key)
+        if target_ad is None:
             continue
-
-        ad_index = matched_indexes[0]
+        ad_index = target_ad.name
 
 
         # -------------------------------------------------
